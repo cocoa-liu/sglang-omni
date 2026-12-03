@@ -116,7 +116,7 @@ jobs:
           outputs: type=oci,dest=${{ runner.temp }}/sglang-910b,tar=false
           provenance: false
           cache-from: type=gha,scope=sglang-910b
-          cache-to: ${{ needs.preprocess.outputs.publish == 'true' && 'type=gha,mode=max,scope=sglang-910b' || '' }}
+          cache-to: type=gha,mode=max,scope=sglang-910b
       - name: Image metadata
         id: meta
         uses: docker/metadata-action@v5
