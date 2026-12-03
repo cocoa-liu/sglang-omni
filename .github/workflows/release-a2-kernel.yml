@@ -1,0 +1,155 @@
+name: Build A2 kernel release archive
+
+on:
+  push:
+    branches: [codex/publish-a2-kernel]
+    paths:
+      - .github/workflows/release-a2-kernel.yml
+      - scripts/npu/package_a2_kernel.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a2-kernel-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  KERNEL_VERSION: 2026.11.0.post18
+  KERNEL_REVISION: ae205b2e3a7db2358089bd391eed1c034fb922c7
+  CANN_IMAGE: quay.io/ascend/cann:9.2.0-910b-ubuntu22.04-py3.12@sha256:1aa49ce50f857ff6e1133969440227d50538ae76ffac53642443176f8e8b0a3c
+  TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+
+jobs:
+  build:
+    if: github.repository == 'cocoa-liu/sglang-omni'
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 360
+    container:
+      image: quay.io/ascend/cann:9.2.0-910b-ubuntu22.04-py3.12@sha256:1aa49ce50f857ff6e1133969440227d50538ae76ffac53642443176f8e8b0a3c
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: sgl-project/sgl-kernel-npu
+          ref: ${{ env.KERNEL_REVISION }}
+          submodules: recursive
+          persist-credentials: false
+          path: kernel
+      - name: Install the release build dependencies
+        working-directory: kernel
+        run: |
+          bash scripts/npu_ci_install_dependency.sh --cann-version 9.2.0
+          apt-get install -y procps
+      - name: Prepare the A2 compiler target and library paths
+        working-directory: kernel
+        run: |
+          git config --global --add safe.directory "$PWD"
+          test "$(git rev-parse HEAD)" = "$KERNEL_REVISION"
+          patch --batch --forward --fuzz=0 --reject-file=- python/sgl_kernel_npu/build_tools/third_party.py <<'PATCH'
+          --- third_party.py
+          +++ third_party.py
+          @@ -20,7 +20,7 @@
+           _ADAPTERS = {"ops_transformer", "cann_recipes_infer"}
+
+           # Third-party builds use a single SoC target for each architecture.
+          -_SOC_BY_ARCH = {"2201": "ascend910_93", "3510": "ascend950"}
+          +_SOC_BY_ARCH = {"2201": "ascend910b", "3510": "ascend950"}
+
+
+           @lru_cache(maxsize=None)
+          PATCH
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          export LD_LIBRARY_PATH="${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/$(arch)-linux/devlib"
+          printf '%s\n' \
+            'source /usr/local/Ascend/ascend-toolkit/set_env.sh' \
+            'export LD_LIBRARY_PATH="${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/$(arch)-linux/devlib"' \
+            > "$RUNNER_TEMP/a2-build-env.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/a2-build-env.sh" >> "$GITHUB_ENV"
+          python3 -c 'import ctypes, os; ctypes.CDLL(os.environ["ASCEND_HOME_PATH"] + "/lib64/libgraph_base.so"); print("CANN graph library loaded")'
+          nproc
+          free -h
+          df -h .
+      - uses: actions/cache/restore@v4
+        id: kernel_cache
+        with:
+          path: kernel/build/third_party
+          key: a2-kernel-${{ env.KERNEL_REVISION }}-cann9.2.0-torch2.13.0-py312-arm64-v1
+      - name: Build DeepEP for Ascend910B1
+        working-directory: kernel
+        run: bash build.sh -a deepep Ascend910B1
+      - name: Build attentions
+        working-directory: kernel
+        run: bash build.sh -a attentions
+      - name: Build torch-memory-saver
+        working-directory: kernel
+        run: bash build.sh -a memory-saver
+      - name: Preserve the auxiliary wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2-auxiliary-wheels
+          path: kernel/output/*.whl
+          if-no-files-found: error
+          retention-days: 14
+      - name: Build the complete SGL-Kernel-NPU wheel
+        working-directory: kernel
+        run: |
+          mkdir -p build
+          (
+            while sleep 60; do
+              date -u '+Build heartbeat: %Y-%m-%dT%H:%M:%SZ'
+              free -h
+              df -h .
+              ps -eo comm,pcpu,pmem --sort=-pcpu | sed -n '1,8p'
+            done
+          ) &
+          heartbeat_pid=$!
+          trap 'kill "$heartbeat_pid" 2>/dev/null || true' EXIT
+          python3 setup.py --arch-version 2201 --ops all --artifact wheel --jobs "$(nproc)" 2>&1 | tee build/a2-kernel.log
+      - name: Preserve the compiled wheels
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2-compiled-wheels
+          path: kernel/output/*.whl
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Install and check the wheels without a device
+        working-directory: kernel
+        run: |
+          python3 -m pip install --no-deps output/*.whl
+          cd "$(python3 -m pip show deep-ep | awk '/^Location:/ {print $2}')"
+          ln -sf deep_ep/deep_ep_cpp*.so .
+          python3 -c 'import sgl_kernel_npu, deep_ep, torch_memory_saver; print("Kernel package imports passed")'
+          python3 -m pip show sgl-kernel-npu deep-ep attentions torch-memory-saver
+      - name: Validate and package the release archive
+        run: python3 scripts/npu/package_a2_kernel.py kernel dist
+      - name: Upload the release archive and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2-kernel-release
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Preserve verified third-party build cache
+        if: always() && steps.kernel_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: kernel/build/third_party
+          key: ${{ steps.kernel_cache.outputs.cache-primary-key }}
+      - name: Preserve build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2-kernel-build-logs
+          path: |
+            kernel/build/a2-kernel.log
+            kernel/build/third_party/**/*.log
+          if-no-files-found: warn
+          retention-days: 14
