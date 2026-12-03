@@ -1,0 +1,154 @@
+name: Publish the A2 kernel release archive
+
+on:
+  push:
+    branches: [codex/publish-a2-kernel]
+    paths:
+      - .github/workflows/publish-a2-kernel-archive.yml
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-a2-kernel-archive
+  cancel-in-progress: false
+
+env:
+  SOURCE_RUN_ID: '47061731635'
+  RELEASE_TAG: a2-kernel-2026.11.0.post18-cann9.2.0-r1
+  RELEASE_TARGET: 86b56d5898fee1c87a6ec500bb59e8130c6ceeb5
+  KERNEL_VERSION: 2026.11.0.post18
+  KERNEL_REVISION: ae205b2e3a7db2358089bd391eed1c034fb922c7
+  CANN_IMAGE: quay.io/ascend/cann:9.2.0-910b-ubuntu22.04-py3.12@sha256:1aa49ce50f857ff6e1133969440227d50538ae76ffac53642443176f8e8b0a3c
+  ARCHIVE_NAME: sgl-kernel-npu-2026.11.0.post18-torch2.13.0-py312-cann9.2.0-910b-aarch64.zip
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  publish:
+    if: github.repository == 'cocoa-liu/sglang-omni'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the source build and validation steps
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID" |
+            jq --exit-status --arg target "$RELEASE_TARGET" '
+              .head_sha == $target and .path == ".github/workflows/release-a2-kernel.yml"
+            '
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID/jobs?per_page=100" |
+            jq --exit-status --arg target "$RELEASE_TARGET" '
+              [.jobs[] | select(.name == "build" and .head_sha == $target)] |
+              length == 1 and (.[0].steps |
+                map(select(.conclusion == "success") | .name) | contains([
+                  "Build DeepEP for Ascend910B1",
+                  "Build attentions",
+                  "Build torch-memory-saver",
+                  "Build the complete SGL-Kernel-NPU wheel",
+                  "Install and check the wheels without a device",
+                  "Validate and package the release archive",
+                  "Upload the release archive and checksums"
+                ]))
+            '
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ env.SOURCE_RUN_ID }}
+          name: a2-kernel-release
+          path: dist
+      - name: Verify the release archive
+        working-directory: dist
+        run: |
+          sha256sum --check SHA256SUMS
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import zipfile
+          from pathlib import Path
+
+          metadata_bytes = Path("build-metadata.json").read_bytes()
+          metadata = json.loads(metadata_bytes)
+          expected_fields = {
+              "kernel_version": os.environ["KERNEL_VERSION"],
+              "kernel_revision": os.environ["KERNEL_REVISION"],
+              "base_image": os.environ["CANN_IMAGE"],
+              "source_patch": "a2-source.patch",
+          }
+          if any(metadata[name] != value for name, value in expected_fields.items()):
+              raise ValueError("Build metadata differs from the fixed release source")
+          else:
+              pass
+          source_patch = Path("a2-source.patch").read_bytes()
+          if hashlib.sha256(source_patch).hexdigest() != metadata["source_patch_sha256"]:
+              raise ValueError("Source patch checksum differs from the build metadata")
+          else:
+              pass
+          wheels = metadata["wheels"]
+          if set(wheels) != {"sgl-kernel-npu", "deep-ep", "attentions", "torch-memory-saver"}:
+              raise ValueError("Expected all four kernel wheel distributions")
+          else:
+              pass
+          with zipfile.ZipFile(os.environ["ARCHIVE_NAME"]) as archive:
+              filenames = archive.namelist()
+              wheel_filenames = [name for name in filenames if name.endswith(".whl")]
+              if (
+                  archive.testzip() is not None
+                  or len(filenames) != len(set(filenames))
+                  or len(wheel_filenames) != 4
+                  or set(wheel_filenames) != {wheel["filename"] for wheel in wheels.values()}
+                  or archive.read("build-metadata.json") != metadata_bytes
+                  or archive.read("a2-source.patch") != source_patch
+              ):
+                  raise ValueError("Release archive integrity or inventory check failed")
+              else:
+                  pass
+              for wheel in wheels.values():
+                  filename = wheel["filename"]
+                  if (
+                      Path(filename).name != filename
+                      or not filename.endswith("-cp312-cp312-linux_aarch64.whl")
+                      or archive.getinfo(filename).file_size != wheel["size_bytes"]
+                      or hashlib.sha256(archive.read(filename)).hexdigest() != wheel["sha256"]
+                  ):
+                      raise ValueError(f"Wheel does not match its build metadata: {filename}")
+                  else:
+                      pass
+          print("Verified the fixed A2 release archive and all four wheels")
+          PY
+      - name: Create the draft, upload all assets, and publish
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > "$RUNNER_TEMP/a2-kernel-release-notes.md" <<'NOTES'
+          Complete A2 / Ascend 910B kernel bundle for CANN 9.2.0.
+
+          This is a community build from `sgl-project/sgl-kernel-npu` release `2026.11.0.post18`, fixed at commit `ae205b2e3a7db2358089bd391eed1c034fb922c7`.
+
+          - Target: Linux ARM64, Python 3.12, PyTorch 2.13.0, torch-npu 2.13.0, CANN 9.2.0.
+          - Contents: all four release components (`sgl_kernel_npu`, `deep_ep`, `attentions`, `torch_memory_saver`). No operators are removed.
+          - A2 adaptation: select `ascend910b` for architecture 2201 third-party builds and `Ascend910B1` for DeepEP. Other build steps follow the pinned source.
+          - The ZIP includes the original wheels, build metadata, the applied source patch, and license notices. `build-metadata.json` records the actual wheel versions; the main wheel version may differ from the source release tag.
+          - Validation: successful compilation, installation and package import checks without a device; archive integrity and third-party operator inventories/file hashes checked. NPU inference has not been verified.
+
+          Build recipe and logs: https://github.com/cocoa-liu/sglang-omni/actions/runs/47061731635
+
+          Download the ZIP and `SHA256SUMS` from this release, then verify the ZIP before using it as a fixed dependency. The four wheel files are at the root of the archive, matching the upstream installer layout.
+          NOTES
+          gh release create "$RELEASE_TAG" --draft --target "$RELEASE_TARGET" \
+            --title "A2 kernel 2026.11.0.post18 for CANN 9.2.0" \
+            --notes-file "$RUNNER_TEMP/a2-kernel-release-notes.md" --latest=false
+          gh release upload "$RELEASE_TAG" \
+            "$ARCHIVE_NAME" SHA256SUMS build-metadata.json a2-source.patch
+          gh release view "$RELEASE_TAG" --json assets |
+            jq --exit-status --arg archive "$ARCHIVE_NAME" '
+              [.assets[].name] | sort == ([$archive, "SHA256SUMS", "build-metadata.json", "a2-source.patch"] | sort)
+            '
+          gh release edit "$RELEASE_TAG" --draft=false --latest=false
