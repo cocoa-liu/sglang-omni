@@ -68,7 +68,7 @@ jobs:
       - name: Read shared NPU configuration
         id: config
         run: |
-          matrix=$(python scripts/npu/config.py --matrix)
+          matrix=$(python scripts/npu/config.py --matrix | python -c 'import json, sys; print(json.dumps({"include": [row for row in json.load(sys.stdin)["include"] if row["device"] == "910b"]}))')
           base_image_a3=$(python scripts/npu/config.py --get base-image-a3)
           base_image_950=$(python scripts/npu/config.py --get base-image-950)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
