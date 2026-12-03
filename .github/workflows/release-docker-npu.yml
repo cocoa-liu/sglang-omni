@@ -101,6 +101,18 @@ jobs:
           sglang_ref=$(python scripts/npu/config.py --get sglang-base-ref)
           echo "sglang_tag=$sglang_ref" >> "$GITHUB_OUTPUT"
           bash scripts/npu/prepare_sglang_a2.sh .cache/sglang-910b
+          python3 - <<'PY'
+          from pathlib import Path
+          dockerfile = Path('.cache/sglang-910b/npu.Dockerfile')
+          source = dockerfile.read_text()
+          marker = 'bash build.sh -a deepep Ascend910B1'
+          probe = '''echo "Checking CANN graph library resolution"
+          ldd "${ASCEND_HOME_PATH}/lib64/libgraph_base.so"
+          python3 -c 'import ctypes, os; ctypes.CDLL(os.environ["ASCEND_HOME_PATH"] + "/lib64/libgraph_base.so"); print("CANN graph library loaded with upstream search order")'
+          '''
+          assert source.count(marker) == 1
+          dockerfile.write_text(source.replace(marker, probe + marker))
+          PY
       - name: Build the SGLang 910B base
         if: matrix.device == '910b'
         id: sglang_base
