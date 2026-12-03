@@ -1,8 +1,7 @@
 name: Verify CANN 9.2 NPU images
 
 on:
-  push:
-    branches: [codex/verify-cann92-a2]
+  workflow_dispatch:
 
 permissions:
   contents: read
